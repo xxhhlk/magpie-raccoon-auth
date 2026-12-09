@@ -359,25 +359,30 @@ test("usage reports Credits window when unexpired bills account for total grante
   // value of 300 (plugins #1776). Its limit is the two live daily grants
   // (600), not 2,100: 81 of them is spent, not 1,581 (plugins #1807)
   expect(u.windows.length).toBe(2)
+  // The daily pool is a wallet of what is left, resetting at the next
+  // Beijing midnight, and routing may spend it (not aside). Of 519, b1
+  // (expiring last) holds its 300 and b2 the 219 left, so 219 runs out on
+  // 10-17, not b2's face value of 300 (plugins #1776).
   expect(u.windows[0]).toMatchObject({
     name: "Daily pool",
-    amount: 81,
-    limit: 600,
-    display: "81 / 600",
+    balance: 519,
+    used: 0,
     unit: "credits",
-    aside: true,
     runsOutAt: "2029-10-17T15:59:59.000Z",
     runsOut: 219,
   })
+  expect(u.windows[0].aside).toBeUndefined()
+  expect(typeof u.windows[0].resetsAt).toBe("string")
+  // The reward grant carries no created_at, so the long-lived pool is
+  // undated: Credits keeps its share and shows no lapse.
   expect(u.windows[1]).toMatchObject({
     name: "Credits",
     amount: 81,
     limit: 9600,
     display: "81 / 9600",
     unit: "credits",
-    runsOutAt: "2029-10-17T15:59:59.000Z",
-    runsOut: 219,
   })
+  expect(u.windows[1].runsOutAt).toBeUndefined()
   expect(u.windows[1].aside).toBeUndefined()
 })
 
@@ -435,12 +440,12 @@ test("the daily pool reads used / limit like the aggregate, and a swept-late gra
   })
   const hooks = await RaccoonAuthPlugin({ client: {} })
   const u = await hooks.auth.usage(async () => ({ type: "oauth", access: validTok, refresh: "rt1", expires: Date.now() + 3600_000 }))
-  // remaining 1,956 of 2,100: 144 used, same direction as the Credits line
+  // the daily pool is the wallet of what is left (1,956), resetting at the
+  // next Beijing midnight; the swept-late remainder is part of it
   expect(u.windows[0]).toMatchObject({
     name: "Daily pool",
-    amount: 144,
-    limit: 2100,
-    display: "144 / 2100",
+    balance: 1956,
+    used: 0,
     unit: "credits",
     runsOutAt: new Date(Date.parse(iso(now + day))).toISOString(),
     runsOut: 300,
@@ -472,9 +477,9 @@ test("a daily_points over 2,100 raises the pool's limit instead of reading negat
   const u = await hooks.auth.usage(async () => ({ type: "oauth", access: validTok, refresh: "rt1", expires: Date.now() + 3600_000 }))
   expect(u.windows[0]).toMatchObject({
     name: "Daily pool",
-    amount: 0,
-    limit: 2500,
-    display: "0 / 2500",
+    balance: 2500,
+    used: 0,
+    unit: "credits",
   })
 })
 
@@ -1934,15 +1939,16 @@ test("an oldest daily grant already spent is not reported as running out (plugin
     balance: { available_points: 10800, daily_points: 1800, reward_points: 9000, monthly_points: 0, topup_points: 0 },
     items,
   })
-  expect(u.windows[0]).toMatchObject({ name: "Daily pool", amount: 300, limit: 2100 })
+  expect(u.windows[0]).toMatchObject({ name: "Daily pool", balance: 1800, used: 0 })
   // what runs out next is the next grant that still holds credits, a day later
   expect(u.windows[0].runsOutAt).toBe(at(now + 3_600_000 + day))
   expect(u.windows[0].runsOut).toBe(300)
-  expect(u.windows[0].aside).toBe(true)
+  expect(u.windows[0].aside).toBeUndefined()
   expect(u.windows[1]).toMatchObject({ name: "Credits" })
   expect(u.windows[1].aside).toBeUndefined()
-  expect(u.windows[1].runsOutAt).toBe(at(now + 3_600_000 + day))
-  expect(u.windows[1].runsOut).toBe(300)
+  // the reward grant is undated, so the long-lived pool carries no lapse
+  expect(u.windows[1].runsOutAt).toBeUndefined()
+  expect(u.windows[1].runsOut).toBeUndefined()
 })
 
 test("the soonest daily grant runs out with what is left of it, not its face value (plugins #1776)", async () => {
@@ -1954,10 +1960,12 @@ test("the soonest daily grant runs out with what is left of it, not its face val
       balance: { available_points: 9000 + 2100 - used, daily_points: 2100 - used, reward_points: 9000, monthly_points: 0, topup_points: 0 },
       items,
     })
-    expect(u.windows[0]).toMatchObject({ name: "Daily pool", amount: used, limit: 2100, display: `${used} / 2100` })
+    expect(u.windows[0]).toMatchObject({ name: "Daily pool", balance: 2100 - used, used: 0 })
     expect(u.windows[0].runsOutAt).toBe(at(now + 3_600_000))
     expect(u.windows[0].runsOut).toBe(300 - used)
-    expect(u.windows[1]).toMatchObject({ name: "Credits", amount: used, runsOutAt: at(now + 3_600_000), runsOut: 300 - used })
+    expect(u.windows[1]).toMatchObject({ name: "Credits", amount: used })
+    // the reward grant is undated, so Credits carries no lapse here
+    expect(u.windows[1].runsOutAt).toBeUndefined()
     server.stop(true)
     server = null
   }
@@ -2013,8 +2021,8 @@ test("an unclaimed day's grant is not read as spent (plugins #1807, account A)",
     balance: { available_points: 1466, daily_points: 1466, reward_points: 0, monthly_points: 0, topup_points: 0 },
     items: sixDaysOfDailyGrants(now),
   })
-  // 1,800 live less 1,466 left: 334 used, not 634 of 2,100
-  expect(u.windows[0]).toMatchObject({ name: "Daily pool", amount: 334, limit: 1800, display: "334 / 1800" })
+  // the daily pool is the wallet of what is left (1,466)
+  expect(u.windows[0]).toMatchObject({ name: "Daily pool", balance: 1466, used: 0 })
   // first to expire, first spent: today's 300 is spent and passed over, and
   // tomorrow's holds 1,466 less the four whole grants after it (266)
   expect(u.windows[0].runsOutAt).toBe(at(now + 3_600_000 + day))
@@ -2032,7 +2040,7 @@ test("an unclaimed day's grant is not read as spent (plugins #1807, account B)",
       items: sixDaysOfDailyGrants(now),
     })
     const used = 1800 - left
-    expect(u.windows[0]).toMatchObject({ name: "Daily pool", amount: used, limit: 1800, display: `${used} / 1800` })
+    expect(u.windows[0]).toMatchObject({ name: "Daily pool", balance: left, used: 0 })
     // today's batch is not spent yet: it is what runs out next, with what is left of it
     expect(u.windows[0].runsOutAt).toBe(at(now + 3_600_000))
     expect(u.windows[0].runsOut).toBe(300 - used)
@@ -2048,7 +2056,7 @@ test("claiming the day's grant raises the limit and leaves what is used alone (p
     balance: { available_points: 1766, daily_points: 1766, reward_points: 0, monthly_points: 0, topup_points: 0 },
     items: [{ bill_id: "d6", biz_type: "daily_grant", event_name: "每日积分发放", points: 300, expire_at: iso(now + 3_600_000 + 6 * day) }, ...sixDaysOfDailyGrants(now)],
   })
-  expect(u.windows[0]).toMatchObject({ name: "Daily pool", amount: 334, limit: 2100, display: "334 / 2100" })
+  expect(u.windows[0]).toMatchObject({ name: "Daily pool", balance: 1766, used: 0 })
   expect(u.windows[0].runsOutAt).toBe(at(now + 3_600_000 + day))
   expect(u.windows[0].runsOut).toBe(266)
 })
@@ -2059,9 +2067,10 @@ test("unread bills fall back to 2,100, not to a pool of 0 (plugins #1807)", asyn
     bills: () => new Response("upstream error", { status: 502 }),
   })
   expect(u.windows.length).toBe(2)
-  expect(u.windows[0]).toMatchObject({ name: "Daily pool", amount: 634, limit: 2100, aside: true })
+  expect(u.windows[0]).toMatchObject({ name: "Daily pool", balance: 1466, used: 0 })
   expect(u.windows[0].runsOutAt).toBeUndefined()
-  // the pool is a detail: the balance is what routing reads (plugins #2152)
+  expect(u.windows[0].aside).toBeUndefined()
+  // the balance is what routing reads when bills can't say the grants
   expect(u.windows[1]).toEqual({ name: "Credits", balance: 1466, unit: "credits" })
 })
 
@@ -2075,7 +2084,7 @@ test("a full page of income bills may have left grants out, so the pool falls ba
     balance: { available_points: 1660, daily_points: 1466, reward_points: 194, monthly_points: 0, topup_points: 0 },
     items,
   })
-  expect(u.windows[0]).toMatchObject({ name: "Daily pool", amount: 634, limit: 2100 })
+  expect(u.windows[0]).toMatchObject({ name: "Daily pool", balance: 1466, used: 0 })
 })
 
 test("a daily pool over the live daily grants the bills list falls back to 2,100 (plugins #1807)", async () => {
@@ -2086,7 +2095,7 @@ test("a daily pool over the live daily grants the bills list falls back to 2,100
     balance: { available_points: 1850, daily_points: 1850, reward_points: 0, monthly_points: 0, topup_points: 0 },
     items: sixDaysOfDailyGrants(now),
   })
-  expect(u.windows[0]).toMatchObject({ name: "Daily pool", amount: 250, limit: 2100 })
+  expect(u.windows[0]).toMatchObject({ name: "Daily pool", balance: 1850, used: 0 })
 })
 
 // plugins #2152 (harry-aks): with a Daily pool on the card, Credits was
@@ -2121,17 +2130,15 @@ test("Credits, not the Daily pool, is what routing judges (plugins #2152)", asyn
     })
     expect(u.balance).toBeUndefined()
     expect(u.windows.length).toBe(2)
-    // the pool stays on the card as a detail, 90.2% and 93.4% as reported
-    expect(u.windows[0]).toMatchObject({ name: "Daily pool", display: pool, limit: 1800, aside: true })
+    // the daily pool is a wallet of what is left, spent first by routing
+    expect(u.windows[0]).toMatchObject({ name: "Daily pool", balance: acct.daily, used: 0 })
     expect(u.windows[1]).toMatchObject({ name: "Credits", display: credits })
     expect(u.windows[1].aside).toBeUndefined()
     expect(routedUsed(u)).toBeCloseTo(judged, 1)
-    // what lapses first still reaches routing (plugins #1178): the pool's
-    // balance sits in its last grant, and Credits carries it, so Use before
-    // expiry and Free quota by expiry still spend it first
-    const lapse = { runsOutAt: at(now + 3_600_000 + 5 * day), runsOut: acct.daily }
-    expect(u.windows[0]).toMatchObject(lapse)
-    expect(u.windows[1]).toMatchObject(lapse)
+    // the reward grant is undated, so Credits carries no lapse here; the
+    // pool's own lapse still shows on its window
+    expect(u.windows[1].runsOutAt).toBeUndefined()
+    expect(u.windows[0]).toMatchObject({ runsOutAt: at(now + 3_600_000 + 5 * day), runsOut: acct.daily })
     server.stop(true)
     server = null
   }
@@ -2158,8 +2165,9 @@ test("unread bills judge the account by its balance, not the Daily pool (plugins
   })
   expect(u.balance).toBeUndefined()
   expect(u.windows.length).toBe(2)
-  // the bills can't say the pool's grants: 2,100 less 177 left
-  expect(u.windows[0]).toMatchObject({ name: "Daily pool", amount: 1923, limit: 2100, aside: true })
+  // the bills can't say the pool's grants: the pool is its balance
+  expect(u.windows[0]).toMatchObject({ name: "Daily pool", balance: 177, used: 0 })
+  expect(u.windows[0].aside).toBeUndefined()
   expect(u.windows[1]).toEqual({ name: "Credits", balance: 9259, unit: "credits" })
   expect(routedUsed(u)).toBe(0)
 })
@@ -2290,7 +2298,7 @@ test("usage builds the Daily pool from v2's pages when v1 answers 403 (plugins #
   const u = await hooks.auth.usage(async () => ({ type: "oauth", access: raccoonAuth1809().access, refresh: "rt1", expires: Date.now() + 3600_000 }))
   // the six live grants are on two pages, the expired ones on a third
   expect(pagesRead).toBe(3)
-  expect(u.windows[0]).toMatchObject({ name: "Daily pool", amount: 334, limit: 1800, display: "334 / 1800" })
+  expect(u.windows[0]).toMatchObject({ name: "Daily pool", balance: 1466, used: 0 })
   expect(u.windows[0].runsOut).toBe(266)
 })
 
@@ -2312,7 +2320,7 @@ test("a v2 cursor the vendor ignores ends the read, marked full (plugins #1833)"
   const u = await hooks.auth.usage(async () => ({ type: "oauth", access: raccoonAuth1809().access, refresh: "rt1", expires: Date.now() + 3600_000 }))
   expect(pagesRead).toBe(2)
   // what was read may leave grants out: the pool falls back to 2,100, and no grant is counted twice
-  expect(u.windows[0]).toMatchObject({ name: "Daily pool", amount: 634, limit: 2100 })
+  expect(u.windows[0]).toMatchObject({ name: "Daily pool", balance: 1466, used: 0 })
   expect(u.windows[1]).toMatchObject({ name: "Credits", limit: 1800 })
 })
 
