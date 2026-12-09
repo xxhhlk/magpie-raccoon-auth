@@ -1,0 +1,108 @@
+# Keep this fork following magpie-community/plugins (packages/raccoon).
+#
+# The upstream is a monorepo while this fork is the single package at the
+# repository root, so the sync copies packages/raccoon verbatim, then
+# `scripts/apply-local.mjs` replays this fork's changes (Daily pool as a
+# wallet, Credits dated by the long-lived pool, reward grants dated
+# created_at + 365d). If an anchor moved, the scripts fails and the run stops
+# with an issue — never a guessed merge.
+#
+# GITHUB_TOKEN pushes do not trigger ci.yml (GitHub's recursion guard), so the
+# tests run here before the push; a red suite stops the sync the same way.
+
+name: sync-upstream
+
+on:
+  schedule:
+    - cron: "37 3 * * *" # UTC 03:37 = Beijing 11:37
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: oven-sh/setup-bun@v2
+
+      - name: Sync upstream
+        id: sync
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git clone --depth 1 --filter=blob:none --sparse \
+            https://github.com/magpie-community/plugins.git /tmp/up
+          (cd /tmp/up && git sparse-checkout set packages/raccoon)
+          UP_SHA=$(cd /tmp/up && git rev-parse HEAD)
+
+          if [ "$(cat .upstream-sha 2>/dev/null || true)" = "$UP_SHA" ]; then
+            echo "state=unchanged" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # Upstream files verbatim; fork-only files (.github, scripts, .upstream-sha) stay.
+          cp -r /tmp/up/packages/raccoon/. ./
+
+          if ! node scripts/apply-local.mjs; then
+            git checkout -- .
+            echo "state=anchor" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if ! bun install --silent; then
+            git checkout -- .
+            echo "state=install" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if ! bun test; then
+            git checkout -- .
+            echo "state=tests" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "$UP_SHA" > .upstream-sha
+          git add -A
+          if git diff --cached --quiet; then
+            echo "state=unchanged" >> "$GITHUB_OUTPUT"
+          else
+            git commit -m "Sync upstream raccoon $UP_SHA"
+            git push
+            echo "state=synced" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Open an issue when the sync stops
+        if: steps.sync.outputs.state != 'synced' && steps.sync.outputs.state != 'unchanged'
+        uses: actions/github-script@v7
+        env:
+          STATE: ${{ steps.sync.outputs.state }}
+        with:
+          script: |
+            const state = process.env.STATE
+            const titles = {
+              anchor: "raccoon sync: an anchor moved upstream, apply-local failed",
+              install: "raccoon sync: bun install failed",
+              tests: "raccoon sync: tests failed after the upstream update",
+            }
+            await github.rest.issues.create({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              title: titles[state] || `raccoon sync stopped (${state})`,
+              body:
+                `Upstream sync stopped at \`${state}\`.\n\n` +
+                "The fork's changes live in `scripts/apply-local.mjs` (Daily pool as a wallet, " +
+                "Credits dated by the long-lived pool, reward grants dated created_at + 365d). " +
+                "Update the anchors there (or fix the failing test) and the next run picks it up.",
+            })

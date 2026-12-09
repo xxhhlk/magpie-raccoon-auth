@@ -1,6 +1,6 @@
 {
   "name": "magpie-raccoon-auth",
-  "version": "0.1.26",
+  "version": "0.1.25+fork",
   "description": "OpenCode & Magpie provider plugin for SenseTime Raccoon (商汤小浣熊, xiaohuanxiong.com)",
   "type": "module",
   "main": "./opencode.mjs",
