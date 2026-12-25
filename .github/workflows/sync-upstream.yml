@@ -4,11 +4,10 @@
 # repository root, so the sync copies packages/raccoon verbatim, then
 # `scripts/apply-local.mjs` replays this fork's changes (Daily pool as a
 # wallet, Credits dated by the long-lived pool, reward grants dated
-# created_at + 365d). If an anchor moved, the scripts fails and the run stops
-# with an issue — never a guessed merge.
-#
-# GITHUB_TOKEN pushes do not trigger ci.yml (GitHub's recursion guard), so the
-# tests run here before the push; a red suite stops the sync the same way.
+# created_at + 365d), and scripts/raccoon-tests.patch replays the matching
+# test expectations. An anchor or test patch that no longer applies stops
+# the sync with an issue, never a guessed merge.
+# All tests run before the push; a stopped sync makes the job fail.
 
 name: sync-upstream
 
@@ -61,6 +60,13 @@ jobs:
             exit 0
           fi
 
+          # Preserve upstream's new tests; only replay the fork-specific assertions.
+          if ! git apply --check scripts/raccoon-tests.patch || ! git apply scripts/raccoon-tests.patch; then
+            git checkout -- .
+            echo "state=test-patch" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
           if ! bun install --silent; then
             git checkout -- .
             echo "state=install" >> "$GITHUB_OUTPUT"
@@ -93,16 +99,33 @@ jobs:
             const state = process.env.STATE
             const titles = {
               anchor: "raccoon sync: an anchor moved upstream, apply-local failed",
+              "test-patch": "raccoon sync: fork test patch no longer applies",
               install: "raccoon sync: bun install failed",
               tests: "raccoon sync: tests failed after the upstream update",
+            }
+            const title = titles[state] || `raccoon sync stopped (${state})`
+            const open = await github.paginate(github.rest.issues.listForRepo, {
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              state: "open",
+              per_page: 100,
+            })
+            if (open.some(issue => !issue.pull_request && issue.title === title)) {
+              core.info("An open issue already reports this failure.")
+              return
             }
             await github.rest.issues.create({
               owner: context.repo.owner,
               repo: context.repo.repo,
-              title: titles[state] || `raccoon sync stopped (${state})`,
+              title,
               body:
                 `Upstream sync stopped at \`${state}\`.\n\n` +
                 "The fork's changes live in `scripts/apply-local.mjs` (Daily pool as a wallet, " +
                 "Credits dated by the long-lived pool, reward grants dated created_at + 365d). " +
-                "Update the anchors there (or fix the failing test) and the next run picks it up.",
+                "The matching test changes live in `scripts/raccoon-tests.patch`. " +
+                "Update the affected anchors or patch and the next run picks it up.",
             })
+
+      - name: Fail the run when synchronization stops
+        if: always() && steps.sync.outputs.state != 'synced' && steps.sync.outputs.state != 'unchanged'
+        run: exit 1
