@@ -110,7 +110,7 @@ jobs:
               state: "open",
               per_page: 100,
             })
-            if (open.some(issue => !issue.pull_request && issue.title === title)) {
+            if (open.some(issue => !issue.pull_request && issue.user?.login === 'github-actions[bot]' && issue.title === title)) {
               core.info("An open issue already reports this failure.")
               return
             }
@@ -129,3 +129,23 @@ jobs:
       - name: Fail the run when synchronization stops
         if: always() && steps.sync.outputs.state != 'synced' && steps.sync.outputs.state != 'unchanged'
         run: exit 1
+
+      - name: Close resolved sync alerts
+        if: success() && steps.sync.outputs.state == 'synced'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const titles = new Set([
+              'raccoon sync: an anchor moved upstream, apply-local failed',
+              'raccoon sync: fork test patch no longer applies',
+              'raccoon sync: bun install failed',
+              'raccoon sync: tests failed after the upstream update',
+            ])
+            const issues = await github.paginate(github.rest.issues.listForRepo, {
+              owner: context.repo.owner, repo: context.repo.repo, state: 'open', per_page: 100,
+            })
+            for (const issue of issues) {
+              if (issue.pull_request || issue.user?.login !== 'github-actions[bot]' || !titles.has(issue.title)) continue
+              await github.rest.issues.update({ owner: context.repo.owner, repo: context.repo.repo,
+                issue_number: issue.number, state: 'closed', state_reason: 'completed' })
+            }
